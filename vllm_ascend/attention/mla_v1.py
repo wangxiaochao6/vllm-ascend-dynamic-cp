@@ -82,6 +82,7 @@ class AscendPCPMetadata:
     q_full_idx: torch.Tensor = None
     pcp_prefill_mask: torch.Tensor = None
     pcp_allgather_restore_idx: Optional[list[int]] = None
+    dynamic_pcp_size: int = 0
 
 
 @dataclass
@@ -483,7 +484,8 @@ class AscendMLAMetadataBuilder:
                     pcp_prefill_mask=common_long_seq_metadata.pcp_prefill_mask
                     if long_seq_metadata else None,
                     pcp_allgather_restore_idx=long_seq_metadata.
-                    pcp_allgather_restore_idx if long_seq_metadata else None)
+                    pcp_allgather_restore_idx if long_seq_metadata else None,
+                    dynamic_pcp_size=long_seq_metadata.dynamic_pcp_size)
 
             reqs_start = num_decodes  # prefill_start
             tokens_start = num_decode_tokens
@@ -517,11 +519,11 @@ class AscendMLAMetadataBuilder:
                              out=cu_seq_lens_cpu[:, 1:],
                              dtype=torch.int32)
 
-                if self.dcp_size * self.pcp_size > 1:
+                if self.dcp_size * long_seq_metadata.dynamic_pcp_size > 1:
                     if num_computed_tokens_of_pcp_dcp is not None:
                         local_context_lens_allranks = torch.tensor(
                             num_computed_tokens_of_pcp_dcp[reqs_start:num_reqs]
-                        ).reshape(-1, self.dcp_size * self.pcp_size)
+                        ).reshape(-1, self.dcp_size * long_seq_metadata.dynamic_pcp_size)
                     # Note(qcs): The max local context lengths
                     # padded to `cp_local_block_size`.
                     padded_local_context_lens_cpu = (cdiv(
@@ -878,7 +880,7 @@ class AscendMLAImpl(MLAAttentionImpl):
     def _v_up_proj(self, x):
         if x.dtype in [torch.float16, torch.bfloat16] \
                 and hasattr(torch.ops._C_ascend, "batch_matmul_transpose") \
-                and not self.dcp_size * self.pcp_size > 1:
+                and not self.dcp_size * self.pcp_size > 1:   # 待确认
             x = x.view(-1, self.num_heads, self.kv_lora_rank)
             b, _, _ = x.shape
             res = torch.empty((b, self.num_heads, self.v_head_dim),
@@ -1109,7 +1111,7 @@ class AscendMLAImpl(MLAAttentionImpl):
                                dtype=q_nope.dtype,
                                device=q_nope.device)
 
-            if self.dcp_size * self.pcp_size > 1:
+            if self.dcp_size * attn_metadata.prefill.pcp_metadata.dynamic_pcp_size > 1:
                 context_seq_len_npu = prefill_metadata.chunked_context.padded_chunk_seq_lens_npu[
                     i]
 
@@ -1128,11 +1130,11 @@ class AscendMLAImpl(MLAAttentionImpl):
                 cache_kv_c_k_pe = get_dcp_group().all_gather(
                     cache_kv_c_k_pe, 0)
 
-            if self.pcp_size > 1:
+            if attn_metadata.prefill.pcp_metadata.dynamic_pcp_size > 1:
                 cache_kv_c_k_pe = get_pcp_group().all_gather(
                     cache_kv_c_k_pe, 0)
 
-            if self.dcp_size * self.pcp_size > 1:
+            if self.dcp_size * attn_metadata.prefill.pcp_metadata.dynamic_pcp_size > 1:
                 allgatered_kv_c_normed, allgatered_k_pe = cache_kv_c_k_pe.split(
                     [self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
                 kv_c_normed, k_pe = self._reorg_kvcache(
@@ -1158,7 +1160,7 @@ class AscendMLAImpl(MLAAttentionImpl):
                 .split([self.qk_nope_head_dim, self.v_head_dim], dim=-1)
             k_pe = k_pe.expand((*k_nope.shape[:-1], -1))
 
-            if self.pcp_size > 1:
+            if attn_metadata.prefill.pcp_metadata.dynamic_pcp_size > 1:
                 mask = attn_metadata.prefill.pcp_metadata.pcp_prefill_mask
             else:
                 mask = self.prefill_mask
@@ -1556,7 +1558,7 @@ class AscendMLAImpl(MLAAttentionImpl):
                 decode_ql_nope, decode_q_pe, decode_k_nope, decode_k_pe)
         # Preprocess for prefill tokens
         if has_prefill:
-            if self.pcp_size > 1:
+            if self.pcp_size > 1 and self.pcp_size == attn_metadata.prefill.pcp_metadata.dynamic_pcp_size:
                 num_actual_tokens = (attn_metadata.num_actual_tokens_pcp_padded
                                      - self.pcp_size * num_decode_tokens
                                      ) // self.pcp_size + num_decode_tokens
@@ -1567,7 +1569,7 @@ class AscendMLAImpl(MLAAttentionImpl):
                 .view(-1, self.num_heads, self.qk_head_dim)
             prefill_q_pe = prefill_q[..., self.qk_nope_head_dim:]
             prefill_q_nope = prefill_q[..., :self.qk_nope_head_dim]
-            if self.pcp_size > 1:
+            if self.pcp_size > 1 and self.pcp_size == attn_metadata.prefill.pcp_metadata.dynamic_pcp_size:
                 cos = attn_metadata.prefill.cos[:num_actual_tokens -
                                                 num_decode_tokens]
                 sin = attn_metadata.prefill.sin[:num_actual_tokens -
@@ -1578,7 +1580,7 @@ class AscendMLAImpl(MLAAttentionImpl):
             prefill_slots = attn_metadata.slot_mapping[
                 num_decode_tokens:num_actual_tokens]
             prefill_q_pe = self.rope_single(prefill_q_pe, cos, sin)
-            if self.pcp_size > 1:
+            if self.pcp_size > 1 and self.pcp_size == attn_metadata.prefill.pcp_metadata.dynamic_pcp_size:
                 prefill_kv_no_split = kv_no_split[:num_actual_tokens]
                 kv_c, k_pe = prefill_kv_no_split.split(
                     [self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
@@ -1618,14 +1620,13 @@ class AscendMLAImpl(MLAAttentionImpl):
             else:
                 prefill_k_pe, prefill_k_c_normed = self.exec_kv_prefill(
                     prefill_kv_no_split, cos, sin, kv_cache, prefill_slots)
+                prefill_k_pe = prefill_k_pe.view(prefill_q_c.shape[0],
+                                                 self.num_kv_heads, -1)
             prefill_k_nope, prefill_value = self.kv_b_proj(
                 prefill_k_c_normed)[0].view(
                     -1, self.num_heads,
                     self.qk_nope_head_dim + self.v_head_dim).split(
                         [self.qk_nope_head_dim, self.v_head_dim], dim=-1)
-            if not self.pcp_size > 1:
-                prefill_k_pe = prefill_k_pe.view(prefill_q_c.shape[0],
-                                                 self.num_kv_heads, -1)
             prefill_k_pe = prefill_k_pe.expand(
                 (*prefill_k_nope.shape[:-1], -1))
             prefill_preprocess_res = PrefillMLAPreprocessResult(
@@ -1646,7 +1647,7 @@ class AscendMLAImpl(MLAAttentionImpl):
         if attn_metadata is None:
             # Profiling run.
             return output.fill_(0)
-        if self.pcp_size > 1:
+        if self.pcp_size > 1 and self.pcp_size == attn_metadata.prefill.pcp_metadata.dynamic_pcp_size:
             num_actual_tokens = attn_metadata.num_actual_tokens_pcp_padded // self.pcp_size
         else:
             num_actual_tokens = attn_metadata.num_actual_tokens
@@ -1698,7 +1699,7 @@ class AscendMLAImpl(MLAAttentionImpl):
             # FIX: aicore move should be also placed on the comm stream in dbo,
             # otherwise it may affect the accuracy
             # TODO: use an elegant way to overlap
-            if self.pcp_size > 1:
+            if self.pcp_size > 1 and self.pcp_size == attn_metadata.prefill.pcp_metadata.dynamic_pcp_size:
                 output_prefill = self._forward_prefill_cp(
                     prefill_preprocess_res.q_nope, prefill_preprocess_res.q_pe,
                     prefill_preprocess_res.k_nope, prefill_preprocess_res.k_pe,

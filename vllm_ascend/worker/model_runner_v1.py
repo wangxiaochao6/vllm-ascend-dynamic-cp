@@ -83,6 +83,7 @@ from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadataBuilder
 from vllm.v1.attention.backends.utils import (
     AttentionCGSupport, CommonAttentionMetadata,
     reorder_batch_to_split_decodes_and_prefills)
+from vllm.v1.core.sched.output import SchedulerOutput, CachedRequestData, NewRequestData
 from vllm.v1.cudagraph_dispatcher import CudagraphDispatcher
 from vllm.v1.kv_cache_interface import (AttentionSpec,
                                         EncoderOnlyAttentionSpec,
@@ -166,6 +167,22 @@ else:
 @dataclass
 class GraphCaptureContext:
     stream: torch.npu.Stream
+
+
+@dataclass
+class DynamicPCPInfo:
+
+    # For Batch Parallel (similar to DP):
+    # Retains information of all requests,
+    # used to construct model_output
+    original_input_batch: InputBatch = None
+    original_req_ids: list[int] = None
+    original_req_id_to_index: dict[str, int] = None
+    # max num_tokens across all cpranks
+    max_num_token_across_cp: int = 0
+    # After model.forward(), all requests will be AG,
+    # and logits will be selected based on all requests
+    logits_indices: list[int] = None
 
 
 @contextmanager
@@ -617,6 +634,14 @@ class NPUModelRunner(LoRAModelRunnerMixin):
 
         self.transfer_event = torch.npu.Event()
 
+        # 根据 scheduler.output 实时调整
+        # 动态PCP关闭时，dynamic_pcp_size默认等于pcp_size
+        # 动态PCP开启时，dynamic_pcp_size有效值在 [1,pcp_size] 之间
+        #   if dynamic_pcp_size == 1: 执行BP逻辑（类DP）
+        #   if dynamic_pcp_size == pcp_size: 执行原本CP逻辑
+        self.dynamic_pcp_size: int = 0
+        self.dynamic_pcp_info = DynamicPCPInfo()
+
     def _set_up_drafter(self):
         # Set up speculative decoding.
         self.spec_attn_mask = None
@@ -709,6 +734,41 @@ class NPUModelRunner(LoRAModelRunnerMixin):
     def _use_aclgraph(self) -> bool:
         return self.compilation_config.cudagraph_mode != CUDAGraphMode.NONE and self.compilation_config.mode == CompilationMode.VLLM_COMPILE and not self.model_config.enforce_eager
 
+    def _generate_cached_request(self, new_req_data: NewRequestData) -> CachedRequestState:
+        req_id = new_req_data.req_id
+        sampling_params = new_req_data.sampling_params
+        pooling_params = new_req_data.pooling_params
+
+        if sampling_params and \
+            sampling_params.sampling_type == SamplingType.RANDOM_SEED:
+            generator = torch.Generator(device=self.device)
+            generator.manual_seed(sampling_params.seed)
+        else:
+            generator = None
+
+        if pooling_params:
+            assert (task := pooling_params.task) is not None, (
+                "You did not set `task` in the API")
+            model = cast(VllmModelForPooling, self.get_model())
+            to_update = model.pooler.get_pooling_updates(task)
+            to_update.apply(pooling_params)
+
+        backward_kwargs = {}
+        backward_kwargs["mm_features"] = new_req_data.mm_features
+
+        return CachedRequestState(
+            req_id=req_id,
+            prompt_token_ids=new_req_data.prompt_token_ids,
+            sampling_params=sampling_params,
+            pooling_params=pooling_params,
+            generator=generator,
+            block_ids=new_req_data.block_ids,
+            num_computed_tokens=new_req_data.num_computed_tokens,
+            output_token_ids=[],
+            lora_request=new_req_data.lora_request,
+            **backward_kwargs,
+        )
+
     def _update_states(self, scheduler_output: "SchedulerOutput") -> None:
         # Remove finished requests from the cached states.
         for req_id in scheduler_output.finished_req_ids:
@@ -743,40 +803,7 @@ class NPUModelRunner(LoRAModelRunnerMixin):
         # Add new requests to the cached states.
         for new_req_data in scheduler_output.scheduled_new_reqs:
             req_id = new_req_data.req_id
-            sampling_params = new_req_data.sampling_params
-            pooling_params = new_req_data.pooling_params
-
-            if sampling_params and \
-                sampling_params.sampling_type == SamplingType.RANDOM_SEED:
-                generator = torch.Generator(device=self.device)
-                generator.manual_seed(sampling_params.seed)
-            else:
-                generator = None
-
-            if pooling_params:
-                assert (task := pooling_params.task) is not None, (
-                    "You did not set `task` in the API")
-                model = cast(VllmModelForPooling, self.get_model())
-                to_update = model.pooler.get_pooling_updates(task)
-                to_update.apply(pooling_params)
-
-            backward_kwargs = {}
-            backward_kwargs["mm_features"] = new_req_data.mm_features
-
-            # Create request state - PCP/DCP tracking will be computed below
-            self.requests[req_id] = CachedRequestState(
-                req_id=req_id,
-                prompt_token_ids=new_req_data.prompt_token_ids,
-                prompt_embeds=new_req_data.prompt_embeds,
-                sampling_params=sampling_params,
-                pooling_params=pooling_params,
-                generator=generator,
-                block_ids=new_req_data.block_ids,
-                num_computed_tokens=new_req_data.num_computed_tokens,
-                output_token_ids=[],
-                lora_request=new_req_data.lora_request,
-                **backward_kwargs,
-            )
+            self.requests[req_id] = self._generate_cached_request(new_req_data)
 
             # Only relevant for models using M-RoPE (e.g, Qwen2-VL)
             if self.uses_mrope:
@@ -961,9 +988,16 @@ class NPUModelRunner(LoRAModelRunnerMixin):
 
     def _make_attention_mask(self, seq_lens, position,
                              attn_state) -> torch.Tensor:
-        # pcp situation.
-        if self.pcp_size > 1:
+        # TODO-lsj: 动态CP的DP场景需要mask，而且CP也需要mask吧
+        if self.pcp_size > 1 and self.pcp_size == self.dynamic_pcp_size:
             return None
+        if self.pcp_size > 1 and self.dynamic_pcp_size == 1:
+            max_seq_len = max(seq_lens.max().item(), 0)
+            return torch.triu(
+                torch.full((max_seq_len, max_seq_len),
+                            float('-inf') if self.dtype == torch.float16 else 1,
+                            device=self.device,
+                            dtype=torch.bool), 1)
         if self.attn_mask_builder is None:
             raise ValueError("Attn mask builder is None")
         # dcp situation.
@@ -987,7 +1021,7 @@ class NPUModelRunner(LoRAModelRunnerMixin):
 
     def _make_fia_attention_mask(self) -> torch.Tensor:
         # pcp situation.
-        if self.pcp_size > 1:
+        if self.pcp_size > 1 and self.pcp_size == self.dynamic_pcp_size:
             return None
         if self.attn_mask_builder is None:
             raise ValueError("Attn mask builder is None")
@@ -1309,7 +1343,7 @@ class NPUModelRunner(LoRAModelRunnerMixin):
                 decode_threshold=self.reorder_batch_threshold)
 
     def generate_kv_idx(self, scheduler_output):
-        if not self.pcp_size > 1:
+        if not (self.pcp_size > 1 and self.pcp_size == self.dynamic_pcp_size):
             return
         self.cp_kv_recover_idx_for_chunk = [[] for _ in range(self.pcp_size)]
 
@@ -1381,10 +1415,10 @@ class NPUModelRunner(LoRAModelRunnerMixin):
         )
 
         self.input_batch.block_table.compute_slot_mapping(
-            req_indices, positions_np)
+            req_indices, positions_np, dynamic_pcp_size=self.dynamic_pcp_size)
         self.input_batch.block_table.commit_slot_mapping(
             total_num_scheduled_tokens)
-        if self.pcp_size > 1:
+        if self.pcp_size > 1 and self.pcp_size == self.dynamic_pcp_size:
             if not self.vllm_config.model_config.use_mla:
                 self.generate_kv_idx(scheduler_output)
             tokens, position_pcp, pcp_unpad_mask = self._update_tokens_for_pcp(
@@ -1458,7 +1492,7 @@ class NPUModelRunner(LoRAModelRunnerMixin):
         cu_num_tokens, arange = self._get_cumsum_and_arange(
             num_scheduled_tokens)
 
-        if self.pcp_size > 1:
+        if self.pcp_size > 1 and self.pcp_size == self.dynamic_pcp_size:
             positions_np = self.positions_np[:total_num_scheduled_tokens]
             np.add(self.input_batch.num_computed_tokens_cpu[req_indices],
                    position_pcp[:total_num_scheduled_tokens],
@@ -1586,7 +1620,7 @@ class NPUModelRunner(LoRAModelRunnerMixin):
         ]
         num_tokens_np = np.array(num_tokens, dtype=np.int32)
         num_reqs = self.input_batch.num_reqs
-        if self.pcp_size > 1:
+        if self.pcp_size > 1 and self.pcp_size == self.dynamic_pcp_size:
             # while pcp > 1, we need the original num_scheduled_tokens before split
             # to calculate discard_requests_mask
             tokens_original = [
@@ -1726,7 +1760,7 @@ class NPUModelRunner(LoRAModelRunnerMixin):
             self.num_accepted_tokens.np[num_reqs:].fill(1)
             self.num_accepted_tokens.copy_to_gpu()
 
-        if self.speculative_config and self.pcp_size > 1:
+        if self.speculative_config and self.pcp_size > 1 and self.pcp_size == self.dynamic_pcp_size:
             self._generate_pcp_mtp_input(
                 num_reqs, scheduler_output.total_num_scheduled_tokens,
                 scheduler_output.num_scheduled_tokens)
@@ -1737,10 +1771,11 @@ class NPUModelRunner(LoRAModelRunnerMixin):
         # in the same group share the same metadata.
         for kv_cache_group_id, kv_cache_group_spec in enumerate(
                 self.kv_cache_config.kv_cache_groups):
-            slot_mapping_size = (total_num_scheduled_tokens
-                                 if self.pcp_size == 1 else
-                                 total_num_scheduled_tokens * self.pcp_size -
-                                 total_num_pcp_pads)
+            slot_mapping_size = (
+                total_num_scheduled_tokens
+                if self.pcp_size == 1 or self.dynamic_pcp_size == 1 else
+                total_num_scheduled_tokens * self.pcp_size - total_num_pcp_pads
+            )
             if isinstance(kv_cache_group_spec.kv_cache_spec,
                           EncoderOnlyAttentionSpec):
                 # Encoder-only layers do not have KV cache, so we need to
@@ -1760,18 +1795,15 @@ class NPUModelRunner(LoRAModelRunnerMixin):
                 blk_table_tensor = blk_table.get_device_tensor()
                 slot_mapping = blk_table.slot_mapping[:slot_mapping_size]
                 blk_table.slot_mapping[slot_mapping_size:].fill_(0)
-                if self.pcp_size > 1:
+                if self.pcp_size > 1 and self.pcp_size == self.dynamic_pcp_size:
                     slot_mapping_for_pcp = blk_table.slot_mapping[:
                                                                   long_seq_metadata
                                                                   .
                                                                   num_actual_tokens_pcp_padded]
                     slot_mapping_for_pcp[slot_mapping_size:].fill_(-1)
                     assert pcp_unpad_mask is not None
-                    pcp_padded_slot_mapping = self.pcp_padded_slot_mapping[:
-                                                                           pcp_unpad_mask
-                                                                           .
-                                                                           shape[
-                                                                               0]]
+                    pcp_padded_slot_mapping = self.pcp_padded_slot_mapping[
+                                              :pcp_unpad_mask.shape[0]]
                     pcp_padded_slot_mapping.fill_(-1)
                     pcp_padded_slot_mapping[
                         pcp_unpad_mask] = slot_mapping_for_pcp[:
@@ -1808,7 +1840,7 @@ class NPUModelRunner(LoRAModelRunnerMixin):
                 prefill_context_parallel_metadata=long_seq_metadata,
             )
 
-            if self.speculative_config and self.pcp_size > 1:
+            if self.speculative_config and self.pcp_size > 1 and self.pcp_size == self.dynamic_pcp_size:
                 # For pcp + spec decode, we flatten block_table
                 # to avoid irregular spec_attn_mask shape, e.g.,
                 # num_decode_req=2, num_prefill_req=3, num_speculative_tokens=1,
@@ -1920,12 +1952,21 @@ class NPUModelRunner(LoRAModelRunnerMixin):
                 hidden_states = hidden_states[:-pad_size, :]
 
         if self.pcp_size > 1:
-            hidden_states = get_pcp_group().all_gather(
-                hidden_states[:self.num_actual_tokens_pcp_padded //
-                              self.pcp_size], 0)
-            hidden_states = torch.index_select(
-                hidden_states, 0,
-                self.pcp_allgather_restore_idx[:hidden_states.shape[0]])
+            if self.dynamic_pcp_size == self.pcp_size:
+                hidden_states = get_pcp_group().all_gather(
+                    hidden_states[:self.num_actual_tokens_pcp_padded //
+                                self.pcp_size], 0)
+                hidden_states = torch.index_select(
+                    hidden_states, 0,
+                    self.pcp_allgather_restore_idx[:hidden_states.shape[0]])
+            elif self.dynamic_pcp_size == 1:
+                hidden_states = hidden_states[:self.num_actual_tokens_pcp_padded //
+                                self.pcp_size]
+                hidden_states = nn.functional.pad(
+                    hidden_states,
+                    (0, 0, 0,
+                     self.dynamic_pcp_info.max_num_token_across_cp - hidden_states.shape[0]))
+                hidden_states = get_pcp_group().all_gather(hidden_states, 0)
         return hidden_states
 
     def _build_attn_state(self, num_reqs, num_scheduled_tokens,
@@ -1998,7 +2039,7 @@ class NPUModelRunner(LoRAModelRunnerMixin):
 
         # while pcp > 1, decode results may contain padding (from pcp all-gather),
         # update logits_indices after getting draft_token_ids from ori logits_indices
-        if self.pcp_size > 1:
+        if self.pcp_size > 1 and self.pcp_size == self.dynamic_pcp_size:
             cu_num_scheduled_tokens = cu_num_scheduled_tokens * self.pcp_size - num_pcp_pads
             logits_indices_pcp = np.repeat(
                 cu_num_scheduled_tokens - num_sampled_tokens,
@@ -2041,7 +2082,7 @@ class NPUModelRunner(LoRAModelRunnerMixin):
         # draft_token_indices:      [  1,   2,   3, 105, 106, 208]
         draft_token_ids = self.input_ids[logits_indices]
         draft_token_ids = draft_token_ids[target_logits_indices + 1]
-        if self.pcp_size > 1:
+        if self.pcp_size > 1 and self.pcp_size == self.dynamic_pcp_size:
             logits_indices = logits_indices_pcp
         metadata = SpecDecodeMetadata(
             draft_token_ids=draft_token_ids,
@@ -2243,6 +2284,13 @@ class NPUModelRunner(LoRAModelRunnerMixin):
         if model_type == "PanguProMoE":
             moe_comm_type = MoECommType.ALLGATHER
 
+        # TODO-lsj: 1) CP没有适配AG，2) 动态CP的DP没有适配MC2
+        if ((self.pcp_size > 1
+             and moe_comm_type == MoECommType.ALLGATHER)
+                or (self.pcp_size > 1 and self.dynamic_pcp_size == 1
+                    and moe_comm_type == MoECommType.MC2)):
+            moe_comm_type = MoECommType.ALLTOALL
+
         if is_global_first_rank():
             logger.debug(f"num_tokens: {num_tokens}, "
                          f"moe_comm_type: {moe_comm_type}")
@@ -2259,8 +2307,13 @@ class NPUModelRunner(LoRAModelRunnerMixin):
                                "after execute_model() returns None.")
 
         with ProfileExecuteDuration().capture_async("prepare input"):
+            if self.pcp_size > 1:
+                self.dynamic_pcp_size = scheduler_output.dynamic_pcp_size
+                scheduler_output = self._pre_process_sched_output_in_dynamic_pcp(scheduler_output)
             self._update_states(scheduler_output)
             if not scheduler_output.total_num_scheduled_tokens:
+                if self.pcp_size > 1 and self.dynamic_pcp_size == 1:
+                    self._idle_generate()
                 if not has_kv_transfer_group():
                     logger.debug(
                         "skip this step for we receive the data from remote disaggregate prefill node"
@@ -2371,6 +2424,8 @@ class NPUModelRunner(LoRAModelRunnerMixin):
                         self.debugger.stop()
                         self.debugger.step()
                     return pool_output
+                if self.pcp_size > 1 and self.dynamic_pcp_size == 1:
+                    logits_indices = self.dynamic_pcp_info.logits_indices
                 sample_hidden_states = hidden_states[logits_indices]
                 logits = self.model.compute_logits(sample_hidden_states)
             if broadcast_pp_output:
@@ -2429,8 +2484,12 @@ class NPUModelRunner(LoRAModelRunnerMixin):
             # Sample the next token and get logprobs if needed.
             sampling_metadata = self.input_batch.sampling_metadata
             if spec_decode_metadata is None:
+                if self.pcp_size > 1 and self.dynamic_pcp_size == 1:
+                    input_batch = self.dynamic_pcp_info.original_input_batch
+                    sampling_metadata = input_batch.sampling_metadata
                 if lmhead_tp_enable() and logits is not None:
-                    logits = logits[:self.input_batch.num_reqs]
+                    num_reqs = input_batch.num_reqs
+                    logits = logits[:num_reqs]
                 sampler_output = self.sampler(
                     logits=logits,
                     sampling_metadata=sampling_metadata,
@@ -2476,9 +2535,13 @@ class NPUModelRunner(LoRAModelRunnerMixin):
 
             # Copy some objects so they don't get modified after returning.
             # This is important when using async scheduling.
-            req_ids_output_copy = self.input_batch.req_ids.copy()
-            req_id_to_index_output_copy = \
-                self.input_batch.req_id_to_index.copy()
+            if self.pcp_size > 1 and self.dynamic_pcp_size == 1:
+                req_ids_output_copy = self.dynamic_pcp_info.original_req_ids
+                req_id_to_index_output_copy = self.dynamic_pcp_info.original_req_id_to_index
+            else:
+                req_ids_output_copy = self.input_batch.req_ids.copy()
+                req_id_to_index_output_copy = \
+                    self.input_batch.req_id_to_index.copy()
 
             # NOTE: NPU -> CPU Sync happens here.
             # Move as many CPU operations as possible before this sync point.
@@ -2487,6 +2550,7 @@ class NPUModelRunner(LoRAModelRunnerMixin):
                 if logprobs_tensors is not None else None
 
             # Compute prompt logprobs if needed.
+            # TODO-lsj: 动态CP中的DP场景需要额外处理吗？
             prompt_logprobs_dict = self._get_prompt_logprobs_dict(
                 hidden_states[:scheduler_output.total_num_scheduled_tokens],
                 scheduler_output,
@@ -2533,7 +2597,7 @@ class NPUModelRunner(LoRAModelRunnerMixin):
             # NOTE(woosuk): As an exception, when using PP, the scheduler sends
             # the sampled tokens back, because there's no direct communication
             # between the first-stage worker and the last-stage worker.
-            for req_idx in range(num_sampled_tokens):
+            for req_idx in range(len(self.input_batch.req_ids)):
                 if self.use_async_scheduling:
                     sampled_ids = [-1] * 1 if \
                         req_idx not in invalid_req_indices_set else None
@@ -4266,8 +4330,9 @@ class NPUModelRunner(LoRAModelRunnerMixin):
             long_seq_metadata = AscendPrefillContextParallelMetadata(
                 num_actual_tokens_pcp_padded=num_actual_tokens_pcp_padded,
                 num_computed_tokens_of_pcp_dcp=num_computed_tokens_of_pcp_dcp.
-                numpy())
-            if self.pcp_size > 1:
+                numpy(),
+                dynamic_pcp_size=self.dynamic_pcp_size)
+            if self.pcp_size > 1 and self.pcp_size == self.dynamic_pcp_size:
                 q_head_idx, q_tail_idx = [], []
                 kv_with_q_head_nomask_idx, kv_with_q_head_mask_idx = [], []
                 kv_with_q_tail_nomask_idx, kv_with_q_tail_mask_idx = [], []
@@ -4449,3 +4514,145 @@ class NPUModelRunner(LoRAModelRunnerMixin):
             self.input_ids_pcp_full_cpu[:total_num_scheduled_tokens_pcp_full],
             non_blocking=True,
         )
+
+    # 动态CP时，对 scheduler_output 进行前处理
+    def _pre_process_sched_output_in_dynamic_pcp(self, scheduler_output: "SchedulerOutput") -> "SchedulerOutput":
+        print(f"==={dist.get_rank()}===> scheduler_output:{scheduler_output}")
+
+        # 动态PCP仅支持prefill阶段
+        # TODO-lsj: 考虑splitfuse情况
+        if scheduler_output.total_num_scheduled_tokens == 0 or \
+            list(scheduler_output.num_scheduled_tokens.values())[0] == 1:
+            return scheduler_output
+
+        # 动态PCP的DP场景：过滤 scheduler_output 中不属于当前cp_rank的请求
+        if scheduler_output.dynamic_pcp_size == 1:
+            # 清空已有请求
+            # TODO-lsj: 需初始化InputBatch，因为使用copy.deepcopy()无法深拷贝tensor变量。待优化
+            original_input_batch = InputBatch(
+                max_num_reqs=self.max_num_reqs,
+                max_model_len=self.model_config.max_model_len,
+                max_num_batched_tokens=self.max_num_tokens,
+                device=self.device,
+                pin_memory=self.pin_memory,
+                vocab_size=self.model_config.get_vocab_size(),
+                block_sizes=[self.block_size],
+                is_spec_decode=bool(self.vllm_config.speculative_config),
+                logitsprocs=build_logitsprocs(
+                    self.vllm_config, self.device, self.pin_memory,
+                    self.is_pooling_model,
+                    self.vllm_config.model_config.logits_processors),
+                is_pooling_model=self.is_pooling_model,
+                kernel_block_sizes=[[self.vllm_config.cache_config.block_size]],
+                cp_kv_cache_interleave_size=self.parallel_config.cp_kv_cache_interleave_size,
+            )
+            for req_id in original_input_batch.req_ids:
+                original_input_batch.remove_request(req_id)
+
+            # E.g. num_scheduled_tokens = {'1': 5, '2': 11, '3': 3},
+            #      dynamic_pcp_ranks = {'1': 0, '2': 1, '3': 0}
+            #   original_req_id_to_index = {'1': 0, '2': 1, '3': 2}
+            #   req_ids_per_cprank = [['1','3'],['2']]
+            #   num_token_per_cprank = [5+3,11]
+            #   max_num_token_across_cp = 11
+            original_req_id_to_index = {}   # 全量请求的 req_id -> index
+            req_ids_per_cprank = [[] for _ in range(self.pcp_size)]  # 记录各个cprank分到的请求
+            num_token_per_cprank = [0 for _ in range(self.pcp_size)] # 记录各个cprank的token总数
+            for i, req in enumerate(scheduler_output.scheduled_new_reqs): # prefill阶段只有scheduled_new_reqs
+                original_input_batch.add_request(self._generate_cached_request(req))
+                original_req_id_to_index[req.req_id] = i
+                req_ids_per_cprank[scheduler_output.dynamic_pcp_ranks[req.req_id]].append(req.req_id)
+                num_token_per_cprank[scheduler_output.dynamic_pcp_ranks[req.req_id]] += scheduler_output.num_scheduled_tokens[req.req_id]
+            original_input_batch.condense()
+            original_input_batch.refresh_metadata()
+            max_num_token_across_cp = max(num_token_per_cprank)
+
+            # E.g.
+            #   1、forward 结束后，各cprank的 hidden_states 分别为：[8,h] [11,h]
+            #   2、padding 后变为：[8+3=11,h] [11,h]
+            #   3、allgather 后变为：[22,h] ，其中 22 = 5(请求1) + 3(请求3) + 3(pad) + 11(请求2)
+            #   logits_indices = [4,21,7]
+            logits_indices = [0] * len(scheduler_output.num_scheduled_tokens)
+            offset = 0
+            for rank_id, req_ids in enumerate(req_ids_per_cprank):
+                offset = rank_id * max_num_token_across_cp  # 跳过 pad token
+                for req_id in req_ids:
+                    req_len = scheduler_output.num_scheduled_tokens[req_id]
+                    logits_indices[original_req_id_to_index[req_id]] = offset + req_len - 1
+                    offset += req_len
+
+            # 保留原有全量请求的数据
+            self.dynamic_pcp_info.original_input_batch = original_input_batch
+            self.dynamic_pcp_info.original_req_ids = list(scheduler_output.num_scheduled_tokens.keys())
+            self.dynamic_pcp_info.original_req_id_to_index = original_req_id_to_index
+            self.dynamic_pcp_info.max_num_token_across_cp = max_num_token_across_cp
+            self.dynamic_pcp_info.logits_indices = logits_indices
+
+            print(f"===rank{dist.get_rank()}===> "
+                  f"original_input_batch:{original_input_batch}, "
+                  f"original_req_ids: {self.dynamic_pcp_info.original_req_ids}, "
+                  f"original_req_id_to_index:{original_req_id_to_index}, "
+                  f"max_num_token_across_cp:{max_num_token_across_cp}, "
+                  f"logits_indices:{logits_indices}")
+
+            # 仅保留属于当前 cprank 的请求
+            scheduler_output_new = SchedulerOutput(
+                scheduled_new_reqs=[],
+                scheduled_cached_reqs=CachedRequestData.make_empty(),
+                num_scheduled_tokens={},
+                total_num_scheduled_tokens=0,
+                scheduled_spec_decode_tokens={},
+                scheduled_encoder_inputs={},
+                num_common_prefix_blocks=[],
+                finished_req_ids=scheduler_output.finished_req_ids,  # 会根据finished_req_ids进行request.pop，如果pop不存在的req_id则返回None
+                free_encoder_mm_hashes=[],
+                kv_connector_metadata=scheduler_output.kv_connector_metadata,  # 用于KVCache传输
+                dynamic_pcp_size=scheduler_output.dynamic_pcp_size,
+                dynamic_pcp_ranks=scheduler_output.dynamic_pcp_ranks
+            )
+
+            for req_id, req_rank_id in scheduler_output.dynamic_pcp_ranks.items():
+                if req_rank_id != self.pcp_rank:
+                    continue
+                scheduler_output_new.num_scheduled_tokens[req_id] = scheduler_output.num_scheduled_tokens[req_id]
+            scheduler_output_new.total_num_scheduled_tokens = sum(scheduler_output_new.num_scheduled_tokens.values())
+
+            # prefill 阶段只有 scheduled_new_reqs
+            for new_req_data in scheduler_output.scheduled_new_reqs:
+                if scheduler_output.dynamic_pcp_ranks[new_req_data.req_id] != self.pcp_rank:
+                    continue
+                scheduler_output_new.scheduled_new_reqs.append(new_req_data)
+
+            return scheduler_output_new
+
+        return scheduler_output
+
+    # 构造假数据进行陪跑（用于动态CP中BP的陪跑场景）
+    def _idle_generate(self):
+        input_ids_idle = torch.zeros(4, dtype=torch.int32, device=self.device)
+        positions_idle = torch.zeros(4, dtype=torch.int64, device=self.device)
+        num_input_tokens = len(input_ids_idle)
+        moe_comm_type = self._select_moe_comm_method(num_input_tokens, with_prefill=True)
+        has_lora = True if self.lora_config and self.compilation_config.cudagraph_specialize_lora else False
+        aclgraph_runtime_mode, batch_descriptor = \
+            self.aclgraph_dispatcher.dispatch(num_tokens=num_input_tokens, uniform_decode=False, has_lora=has_lora)
+        attn_metadata = None
+
+        with set_ascend_forward_context(
+                attn_metadata,
+                self.vllm_config,
+                num_tokens=num_input_tokens,
+                with_prefill=True,
+                reserved_mc2_mask=self.reserved_mc2_mask,
+                moe_comm_type=moe_comm_type,
+                num_actual_tokens=0,
+                aclgraph_runtime_mode=aclgraph_runtime_mode,
+                batch_descriptor=batch_descriptor,
+                prefetch_stream=self.prefetch_stream,
+                model_instance=self.model,
+                weight_prefetch_method=self.weight_prefetch_method):
+            # generate
+            self._generate_process_reqs_hidden_states(
+                attn_metadata, True, None, input_ids_idle,
+                positions_idle, None, None)
+
