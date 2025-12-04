@@ -620,9 +620,9 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
             remote_engine_id=kv_transfer_params["remote_engine_id"],
             remote_host=kv_transfer_params["remote_host"],
             remote_port=kv_transfer_params["remote_port"],
-            remote_pcp_size=kv_transfer_params["remote_pcp_size"],
-            remote_dcp_size=kv_transfer_params["remote_dcp_size"],
-            remote_dynamic_pcp_ranks=kv_transfer_params["remote_dynamic_pcp_ranks"],
+            remote_pcp_size=kv_transfer_params["remote_pcp_size"] if "remote_pcp_size" in kv_transfer_params else 1,
+            remote_dcp_size=kv_transfer_params["remote_dcp_size"] if "remote_dcp_size" in kv_transfer_params else 1,
+            remote_dynamic_pcp_ranks=kv_transfer_params["remote_dynamic_pcp_ranks"]  if "remote_dynamic_pcp_ranks" in kv_transfer_params else [],
         )
 
 
@@ -1177,6 +1177,7 @@ class MooncakeConnectorWorker:
             # recompute cp/dcp block assign here, maybe we can also pass it from P node meta
             local_block_num = len(meta.local_block_ids)
 
+            remote_pcp_size = meta.remote_pcp_size
             if meta.remote_dynamic_pcp_ranks:
                 remote_pcp_size = len(meta.remote_dynamic_pcp_ranks)
             remote_kv_num = remote_pcp_size * remote_dcp_size
