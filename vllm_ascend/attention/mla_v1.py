@@ -409,8 +409,8 @@ class AscendMLAMetadataBuilder:
         query_start_loc_cpu = common_attn_metadata.query_start_loc_cpu
         long_seq_metadata = common_attn_metadata.prefill_context_parallel_metadata
 
-        if self.enable_dynamic_pcp and long_seq_metadata:
-            self.pcp_size = long_seq_metadata.dynamic_pcp_size
+        if self.enable_dynamic_pcp:
+            self.pcp_size = common_attn_metadata.dynamic_pcp_size
         num_actual_tokens_pcp_padded = long_seq_metadata.num_actual_tokens_pcp_padded if long_seq_metadata else None
         num_computed_tokens_of_pcp_dcp = long_seq_metadata.num_computed_tokens_of_pcp_dcp if long_seq_metadata else None
 

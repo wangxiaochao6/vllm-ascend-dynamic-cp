@@ -1848,6 +1848,7 @@ class NPUModelRunner(LoRAModelRunnerMixin):
                 cos=self.cos,
                 sin=self.sin,
                 prefill_context_parallel_metadata=long_seq_metadata,
+                dynamic_pcp_size=self.pcp_size if self.enable_dynamic_pcp else 0,
             )
 
             if self.speculative_config and self.pcp_size > 1:
@@ -1922,7 +1923,8 @@ class NPUModelRunner(LoRAModelRunnerMixin):
                                              maybe_padded_num_tokens,
                                              input_ids, positions,
                                              intermediate_tensors,
-                                             inputs_embeds):
+                                             inputs_embeds,
+                                             max_num_token_across_dynamic_pcp=0):
         assert self.model is not None
         hidden_states = self.model(
             input_ids=input_ids,
@@ -1974,7 +1976,7 @@ class NPUModelRunner(LoRAModelRunnerMixin):
             hidden_states = nn.functional.pad(
                 hidden_states,
                 (0, 0, 0,
-                    self.dynamic_pcp_info.max_num_token_across_cp - hidden_states.shape[0]))
+                    max_num_token_across_dynamic_pcp - hidden_states.shape[0]))
             hidden_states = get_pcp_group().all_gather(hidden_states, 0)
         return hidden_states
 
@@ -2319,7 +2321,7 @@ class NPUModelRunner(LoRAModelRunnerMixin):
             if not scheduler_output.total_num_scheduled_tokens:
                 if self.enable_dynamic_pcp and self.pcp_size == 1:
                     # 动态CP的DP场景，构造陪跑数据
-                    self._idle_generate()
+                    self._idle_generate(dynamic_pcp_info)
                 if not has_kv_transfer_group():
                     logger.debug(
                         "skip this step for we receive the data from remote disaggregate prefill node"
@@ -2383,7 +2385,8 @@ class NPUModelRunner(LoRAModelRunnerMixin):
 
                 hidden_states = self._generate_process_reqs_hidden_states(
                     attn_metadata, self.with_prefill, maybe_padded_num_tokens,
-                    input_ids, positions, intermediate_tensors, inputs_embeds)
+                    input_ids, positions, intermediate_tensors, inputs_embeds,
+                    dynamic_pcp_info.max_num_token_across_cp)
 
             finished_sending, finished_recving = self.get_finished_kv_transfer(
                 scheduler_output)
@@ -4527,24 +4530,24 @@ class NPUModelRunner(LoRAModelRunnerMixin):
         )
 
     # 动态CP时，对 scheduler_output 进行前处理
-    def _pre_process_sched_output_in_dynamic_pcp(self, scheduler_output: "SchedulerOutput") -> "SchedulerOutput":
+    def _pre_process_sched_output_in_dynamic_pcp(self, scheduler_output: "SchedulerOutput") -> tuple["SchedulerOutput", "DynamicPCPInfo"]:
         print(f"==={dist.get_rank()}===> scheduler_output:{scheduler_output}")
 
-        # 动态PCP仅支持PD分离的prefill阶段
-        if scheduler_output.total_num_scheduled_tokens == 0 or \
-            list(scheduler_output.num_scheduled_tokens.values())[0] == 1:
-            return scheduler_output
+        # 直接将 pcp_size 设置 dynamic_pcp_size ，减少对模型侧后续代码的嵌入修改
+        dynamic_pcp_info.original_pcp_size = self.pcp_size
+        self.pcp_size = scheduler_output.dynamic_pcp_size
 
         # 初始化函数返回值
         scheduler_output_new = scheduler_output
         dynamic_pcp_info = DynamicPCPInfo()
 
+        # 动态PCP仅支持PD分离的prefill阶段
+        if scheduler_output.total_num_scheduled_tokens == 0 or \
+            list(scheduler_output.num_scheduled_tokens.values())[0] == 1:
+            return scheduler_output_new, dynamic_pcp_info
+
         # 将原本的scheduler_output保存
         dynamic_pcp_info.original_scheduler_output = scheduler_output
-
-        # 直接将 pcp_size 设置 dynamic_pcp_size ，减少对模型侧后续代码的嵌入修改
-        dynamic_pcp_info.original_pcp_size = self.pcp_size
-        self.pcp_size = scheduler_output.dynamic_pcp_size
 
         # 动态PCP的DP场景：过滤 scheduler_output 中不属于当前cp_rank的请求
         if scheduler_output.dynamic_pcp_size == 1:
@@ -4611,7 +4614,6 @@ class NPUModelRunner(LoRAModelRunnerMixin):
             dynamic_pcp_info.logits_indices = logits_indices
 
             print(f"===rank{dist.get_rank()}===> "
-                  f"original_input_batch:{original_input_batch}, "
                   f"original_req_ids: {dynamic_pcp_info.original_req_ids}, "
                   f"original_req_id_to_index:{original_req_id_to_index}, "
                   f"max_num_token_across_cp:{max_num_token_across_cp}, "
@@ -4648,7 +4650,7 @@ class NPUModelRunner(LoRAModelRunnerMixin):
         return scheduler_output_new, dynamic_pcp_info
 
     # 构造假数据进行陪跑（用于动态CP中BP的陪跑场景）
-    def _idle_generate(self):
+    def _idle_generate(self, dynamic_pcp_info: "DynamicPCPInfo"):
         input_ids_idle = torch.zeros(4, dtype=torch.int32, device=self.device)
         positions_idle = torch.zeros(4, dtype=torch.int64, device=self.device)
         num_input_tokens = len(input_ids_idle)
@@ -4674,5 +4676,5 @@ class NPUModelRunner(LoRAModelRunnerMixin):
             # generate
             self._generate_process_reqs_hidden_states(
                 attn_metadata, True, None, input_ids_idle,
-                positions_idle, None, None)
+                positions_idle, None, None, dynamic_pcp_info.max_num_token_across_cp)
 
