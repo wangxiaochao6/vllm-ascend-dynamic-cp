@@ -12,8 +12,6 @@ from vllm.forward_context import ForwardContext, get_forward_context
 @dataclass
 # class AscendCommonLongSequenceMetadata:
 class AscendPrefillContextParallelMetadata:
-    dynamic_pcp_size: int = 0
-
     pcp_allgather_restore_idx: torch.Tensor = None
 
     cp_kv_recover_idx_for_chunk: torch.Tensor = None
@@ -110,6 +108,8 @@ class AscendCommonAttentionMetadata:
 
     prefill_context_parallel_metadata: Optional[
         AscendPrefillContextParallelMetadata] = None
+
+    dynamic_pcp_size: int = 0
 
 
 def filter_chunked_req_indices(
